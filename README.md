@@ -1,4 +1,4 @@
-# FolioDesk
+# FolioDesk  (  https://foliodesk.ai.studio/ )
 
 **Precision PDF Editor, Imposition, OCR & AI Study Workbench**
 
