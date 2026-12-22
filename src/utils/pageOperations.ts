@@ -1,4 +1,11 @@
-import type { BlankPageStyle, InvertMode, PdfPageItem } from "../types/pdf";
+import type {
+  BlankPageSizePreset,
+  BlankPageStyle,
+  InvertMode,
+  PageOrientation,
+  PdfPageItem,
+} from "../types/pdf";
+import { PAPER_DIMENSIONS_PT } from "./layoutMath";
 
 export type MoveDirection = "up" | "down" | "top" | "bottom";
 
@@ -38,6 +45,27 @@ export function reorderPages(
   const next = [...pages];
   const [moved] = next.splice(fromIndex, 1);
   next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function swapPagesAtIndices(
+  pages: readonly PdfPageItem[],
+  indexA: number,
+  indexB: number,
+): PdfPageItem[] {
+  if (
+    indexA < 0 ||
+    indexA >= pages.length ||
+    indexB < 0 ||
+    indexB >= pages.length ||
+    indexA === indexB
+  ) {
+    return [...pages];
+  }
+  const next = [...pages];
+  const temp = next[indexA];
+  next[indexA] = next[indexB];
+  next[indexB] = temp;
   return next;
 }
 
@@ -103,6 +131,51 @@ export function deletePages(
   return pages.filter((p) => !targetIds.has(p.id));
 }
 
+export function resolveBlankPageDimensions(
+  sizePreset: BlankPageSizePreset,
+  orientation: PageOrientation,
+  referencePage?: Pick<PdfPageItem, "widthPt" | "heightPt" | "rotation">,
+): { widthPt: number; heightPt: number } {
+  let shortEdge = PAPER_DIMENSIONS_PT.LETTER.width;
+  let longEdge = PAPER_DIMENSIONS_PT.LETTER.height;
+
+  if (sizePreset === "A4") {
+    shortEdge = PAPER_DIMENSIONS_PT.A4.width;
+    longEdge = PAPER_DIMENSIONS_PT.A4.height;
+  } else if (sizePreset === "LETTER") {
+    shortEdge = PAPER_DIMENSIONS_PT.LETTER.width;
+    longEdge = PAPER_DIMENSIONS_PT.LETTER.height;
+  } else if (referencePage) {
+    const eff = getEffectiveDimensions(referencePage);
+    shortEdge = Math.min(eff.width, eff.height);
+    longEdge = Math.max(eff.width, eff.height);
+  }
+
+  return orientation === "landscape"
+    ? { widthPt: longEdge, heightPt: shortEdge }
+    : { widthPt: shortEdge, heightPt: longEdge };
+}
+
+export function updateBlankPageFormat(
+  pages: readonly PdfPageItem[],
+  pageId: string,
+  sizePreset: BlankPageSizePreset,
+  orientation: PageOrientation,
+  referencePage?: Pick<PdfPageItem, "widthPt" | "heightPt" | "rotation">,
+): PdfPageItem[] {
+  const dims = resolveBlankPageDimensions(sizePreset, orientation, referencePage);
+  return pages.map((page) => {
+    if (page.id !== pageId || page.kind !== "blank") return page;
+    return {
+      ...page,
+      blankSizePreset: sizePreset,
+      widthPt: dims.widthPt,
+      heightPt: dims.heightPt,
+      rotation: 0,
+    };
+  });
+}
+
 export function insertBlankPageAt(
   pages: readonly PdfPageItem[],
   index: number,
@@ -110,6 +183,7 @@ export function insertBlankPageAt(
   style: BlankPageStyle,
   widthPt = 612,
   heightPt = 792,
+  sizePreset: BlankPageSizePreset = "match",
 ): PdfPageItem[] {
   const clamped = Math.max(0, Math.min(pages.length, index));
   const label =
@@ -121,6 +195,7 @@ export function insertBlankPageAt(
     sourceName: label,
     sourcePageIndex: -1,
     blankStyle: style,
+    blankSizePreset: sizePreset,
     widthPt,
     heightPt,
     rotation: 0,

@@ -4,12 +4,15 @@ import type { PdfPageItem } from "../types/pdf";
 import {
   movePage,
   reorderPages,
+  swapPagesAtIndices,
   reversePages,
   rotatePages,
   togglePageInvert,
   duplicatePage,
   deletePages,
   insertBlankPageAt,
+  resolveBlankPageDimensions,
+  updateBlankPageFormat,
   parsePageRange,
   getEffectiveDimensions,
 } from "./pageOperations";
@@ -135,4 +138,49 @@ test("getEffectiveDimensions swaps width and height on 90/270 rotations", () => 
     width: 612,
     height: 792,
   });
+});
+
+test("swapPagesAtIndices swaps two pages directly without shifting intermediate items", () => {
+  const pages = makePages(5);
+  const swapped = swapPagesAtIndices(pages, 0, 3);
+  assert.deepEqual(
+    swapped.map((p) => p.id),
+    ["p4", "p2", "p3", "p1", "p5"],
+  );
+  // original array stays immutable
+  assert.deepEqual(
+    pages.map((p) => p.id),
+    ["p1", "p2", "p3", "p4", "p5"],
+  );
+  // out of bounds is a safe no-op copy
+  assert.deepEqual(
+    swapPagesAtIndices(pages, 0, 99).map((p) => p.id),
+    ["p1", "p2", "p3", "p4", "p5"],
+  );
+});
+
+test("resolveBlankPageDimensions and updateBlankPageFormat honor paper size and orientation", () => {
+  const a4Portrait = resolveBlankPageDimensions("A4", "portrait");
+  assert.ok(a4Portrait.heightPt > a4Portrait.widthPt);
+  assert.equal(Math.round(a4Portrait.widthPt), 595);
+  assert.equal(Math.round(a4Portrait.heightPt), 842);
+
+  const a4Landscape = resolveBlankPageDimensions("A4", "landscape");
+  assert.equal(a4Landscape.widthPt, a4Portrait.heightPt);
+  assert.equal(a4Landscape.heightPt, a4Portrait.widthPt);
+
+  const matchLandscape = resolveBlankPageDimensions("match", "landscape", {
+    widthPt: 600,
+    heightPt: 800,
+    rotation: 0,
+  });
+  assert.deepEqual(matchLandscape, { widthPt: 800, heightPt: 600 });
+
+  let pages = insertBlankPageAt(makePages(1), 1, "note-1", "ruled", 595.28, 841.89, "A4");
+  pages = rotatePages(pages, new Set(["note-1"]), 90);
+  pages = updateBlankPageFormat(pages, "note-1", "LETTER", "landscape");
+  assert.equal(pages[1].blankSizePreset, "LETTER");
+  assert.equal(pages[1].widthPt, 792);
+  assert.equal(pages[1].heightPt, 612);
+  assert.equal(pages[1].rotation, 0);
 });

@@ -14,7 +14,27 @@ import type {
   WorkspaceTab,
 } from "../types/pdf";
 import { hasActiveCrop, normalizeCrop, setCropForPages } from "../utils/cropMath";
-import { DEFAULT_LAYOUT_CONFIG } from "../utils/layoutMath";
+import {
+  DEFAULT_LAYOUT_CONFIG,
+  formatPaperSizeLabel,
+  hasActiveLayoutCustomization,
+  hasPlacementOverrides,
+  isSheetImpositionActive,
+} from "../utils/layoutMath";
+
+function prunePlacementOverrides(
+  layout: NUpLayoutConfig,
+  validIds: ReadonlySet<string>,
+): NUpLayoutConfig {
+  const overrides = layout.placementOverrides;
+  if (!overrides) return layout;
+  const entries = Object.entries(overrides).filter(([id]) => validIds.has(id));
+  if (entries.length === Object.keys(overrides).length) return layout;
+  return {
+    ...layout,
+    placementOverrides: entries.length > 0 ? Object.fromEntries(entries) : undefined,
+  };
+}
 
 const MAX_HISTORY = 35;
 
@@ -132,7 +152,8 @@ export type WorkspaceAction =
   | { type: "TOGGLE_SELECT_PAGE"; pageId: string }
   | { type: "SET_SELECTED_IDS"; ids: string[] }
   | { type: "UNDO" }
-  | { type: "REDO" };
+  | { type: "REDO" }
+  | { type: "RESET_WORKSPACE" };
 
 export function workspaceReducer(
   state: PdfWorkspaceState,
@@ -185,6 +206,7 @@ export function workspaceReducer(
         ...state,
         sources: state.sources.filter((s) => s.id !== action.sourceId),
         pages: nextPages,
+        layout: prunePlacementOverrides(state.layout, validIds),
         selectedIds: state.selectedIds.filter((id) => validIds.has(id)),
         activePageIndex: clampPageIndex(state.activePageIndex, nextPages.length),
         ...pushHistory(state),
@@ -198,6 +220,7 @@ export function workspaceReducer(
       return {
         ...state,
         pages: nextPages,
+        layout: prunePlacementOverrides(state.layout, validIds),
         selectedIds: action.clearSelection
           ? []
           : state.selectedIds.filter((id) => validIds.has(id)),
@@ -230,23 +253,18 @@ export function workspaceReducer(
     }
 
     case "SET_LAYOUT": {
-      const isNowImposed =
-        action.layout.pagesPerSheet > 1 ||
-        action.layout.customGrid ||
-        action.layout.noteLines ||
-        action.layout.watermarkText.trim().length > 0 ||
-        action.layout.pageNumbers !== "none";
+      const shouldUseSheets = isSheetImpositionActive(action.layout);
+      const isNowCustomized = hasActiveLayoutCustomization(action.layout);
       const historyPatch = action.recordHistory === false ? {} : pushHistory(state);
       return {
         ...state,
         layout: action.layout,
-        // Automatically align preview mode to sheets when multi-page imposition is enabled
-        previewMode:
-          action.layout.pagesPerSheet > 1 || action.layout.customGrid
-            ? "sheets"
-            : !isNowImposed && state.previewMode === "sheets"
-              ? "document"
-              : state.previewMode,
+        // Automatically align preview mode to sheets when imposition or explicit sheet orientation is enabled
+        previewMode: shouldUseSheets
+          ? "sheets"
+          : !isNowCustomized && state.previewMode === "sheets"
+            ? "document"
+            : state.previewMode,
         ...historyPatch,
       };
     }
@@ -332,6 +350,9 @@ export function workspaceReducer(
       };
     }
 
+    case "RESET_WORKSPACE":
+      return createInitialWorkspaceState();
+
     default:
       return state;
   }
@@ -395,6 +416,22 @@ export function summarizeActiveEdits(state: PdfWorkspaceState): ActiveEditSummar
       id: "layout",
       tab: "layout",
       label: `${state.layout.pagesPerSheet}-up ${state.layout.direction}`,
+    });
+  } else if (state.layout.orientation !== "auto") {
+    const orientLabel =
+      state.layout.orientation === "landscape" ? "Landscape" : "Portrait";
+    items.push({
+      id: "layout-sheet",
+      tab: "layout",
+      label: `${formatPaperSizeLabel(state.layout.paperSize)} ${orientLabel}`,
+    });
+  }
+
+  if (hasPlacementOverrides(state.layout.placementOverrides)) {
+    items.push({
+      id: "layout-positions",
+      tab: "layout",
+      label: "Custom positions",
     });
   }
 

@@ -165,3 +165,63 @@ test("unified undo and redo restore pages, layout, and extensible customEdits to
   state = workspaceReducer(state, { type: "REDO" });
   assert.ok(Array.isArray(state.customEdits.annotations));
 });
+
+test("RESET_WORKSPACE clears sources, pages, edits, and undo history back to initial state", () => {
+  let state = createInitialWorkspaceState();
+  state = workspaceReducer(state, {
+    type: "APPEND_SOURCE",
+    source: makeSampleSource(),
+    pages: makeSamplePages(),
+  });
+  state = workspaceReducer(state, {
+    type: "SET_LAYOUT",
+    layout: { ...state.layout, pagesPerSheet: 4, watermarkText: "DRAFT" },
+  });
+  state = workspaceReducer(state, {
+    type: "UPDATE_PAGE_OCR",
+    pageId: "pg-1",
+    text: "Sample OCR",
+    method: "embedded",
+  });
+
+  state = workspaceReducer(state, { type: "RESET_WORKSPACE" });
+  assert.equal(state.sources.length, 0);
+  assert.equal(state.pages.length, 0);
+  assert.equal(state.layout.pagesPerSheet, 1);
+  assert.equal(state.layout.watermarkText, "");
+  assert.equal(state.past.length, 0);
+  assert.equal(state.future.length, 0);
+  assert.equal(state.previewMode, "document");
+});
+
+test("1-up sheet orientation switches preview to sheets and prunes deleted page overrides", () => {
+  let state = createInitialWorkspaceState();
+  state = workspaceReducer(state, {
+    type: "APPEND_SOURCE",
+    source: makeSampleSource(),
+    pages: makeSamplePages(),
+  });
+  state = workspaceReducer(state, {
+    type: "SET_LAYOUT",
+    layout: {
+      ...state.layout,
+      paperSize: "LETTER",
+      orientation: "landscape",
+      placementOverrides: {
+        "pg-1": { offsetX: 0.1, offsetY: 0, scale: 1.1 },
+      },
+    },
+  });
+
+  assert.equal(state.previewMode, "sheets");
+  const summaryLabels = summarizeActiveEdits(state).map((i) => i.label);
+  assert.ok(summaryLabels.includes("US Letter Landscape"));
+  assert.ok(summaryLabels.includes("Custom positions"));
+
+  // Deleting pg-1 prunes its orphaned placement override automatically
+  state = workspaceReducer(state, {
+    type: "COMMIT_PAGES",
+    updater: (prev) => prev.filter((p) => p.id !== "pg-1"),
+  });
+  assert.equal(state.layout.placementOverrides, undefined);
+});

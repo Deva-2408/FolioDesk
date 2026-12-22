@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, CheckCircle2, Undo2, X } from "lucide-react";
 import type {
+  BlankPageSizePreset,
   BlankPageStyle,
   CropInsets,
   EditScope,
   InvertMode,
+  LayoutPositionEditMode,
   NUpLayoutConfig,
+  PageOrientation,
   PdfPageItem,
   SourceDocument,
 } from "./types/pdf";
@@ -16,10 +19,13 @@ import {
   movePage,
   parsePageRange,
   reorderPages,
+  resolveBlankPageDimensions,
   reversePages,
   rotatePages,
   setInvertModeForPages,
+  swapPagesAtIndices,
   togglePageInvert,
+  updateBlankPageFormat,
   type MoveDirection,
 } from "./utils/pageOperations";
 import { setCropForPages } from "./utils/cropMath";
@@ -27,6 +33,7 @@ import {
   createUnlockedPdfBytes,
   loadPdfFromBytes,
   PdfPasswordRequiredError,
+  releaseAllProxies,
   releaseSourceProxy,
   triggerFileDownload,
 } from "./utils/pdfEngine";
@@ -38,13 +45,17 @@ import {
 import { useWorkspaceLayoutMode } from "./utils/viewportLayout";
 import { WorkspaceProvider, useWorkspaceStore } from "./store/WorkspaceContext";
 import { summarizeActiveEdits } from "./store/workspaceReducer";
-import { clearThumbnailCacheForSource } from "./components/PageThumbnail";
+import {
+  clearAllThumbnailCache,
+  clearThumbnailCacheForSource,
+} from "./components/PageThumbnail";
 import { TopBar, type PagedMobileScreen } from "./components/TopBar";
 import { LivePdfPane } from "./components/LivePdfPane";
 import { EditingOptionsPane } from "./components/EditingOptionsPane";
 import { ExportModal } from "./components/ExportModal";
 import { PageInspectorModal } from "./components/PageInspectorModal";
 import { PasswordModal } from "./components/PasswordModal";
+import { ConfirmHomeModal } from "./components/ConfirmHomeModal";
 
 interface ToastNotice {
   id: number;
@@ -88,8 +99,10 @@ function WorkspaceShell() {
   const [isLoading, setIsLoading] = useState(false);
   const [removingPasswordId, setRemovingPasswordId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [confirmHomeOpen, setConfirmHomeOpen] = useState(false);
   const [inspectIndex, setInspectIndex] = useState<number | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const [layoutEditMode, setLayoutEditMode] = useState<LayoutPositionEditMode>("swap");
 
   const [lockedQueue, setLockedQueue] = useState<PendingLockedPdf[]>([]);
   const [passwordError, setPasswordError] = useState<string | null>(null);
@@ -127,6 +140,28 @@ function WorkspaceShell() {
 
   const handleUndo = useCallback(() => dispatch({ type: "UNDO" }), [dispatch]);
   const handleRedo = useCallback(() => dispatch({ type: "REDO" }), [dispatch]);
+
+  const performResetToHome = useCallback(() => {
+    releaseAllProxies();
+    clearAllThumbnailCache();
+    dispatch({ type: "RESET_WORKSPACE" });
+    setLockedQueue([]);
+    setPasswordError(null);
+    setExportOpen(false);
+    setInspectIndex(null);
+    setConfirmHomeOpen(false);
+    setNotice(null);
+    setLayoutEditMode("swap");
+    setMobileScreen("preview");
+  }, [dispatch]);
+
+  const handleGoHome = useCallback(() => {
+    if (sources.length === 0 && pages.length === 0) {
+      performResetToHome();
+      return;
+    }
+    setConfirmHomeOpen(true);
+  }, [pages.length, performResetToHome, sources.length]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -370,6 +405,16 @@ function WorkspaceShell() {
     [dispatch],
   );
 
+  const handleSwapPages = useCallback(
+    (indexA: number, indexB: number) => {
+      dispatch({
+        type: "COMMIT_PAGES",
+        updater: (prev) => swapPagesAtIndices(prev, indexA, indexB),
+      });
+    },
+    [dispatch],
+  );
+
   const handleReverseOrder = useCallback(() => {
     dispatch({ type: "COMMIT_PAGES", updater: (prev) => reversePages(prev) });
     showNotice("Reversed all page order.", "info", true);
@@ -552,10 +597,17 @@ function WorkspaceShell() {
   );
 
   const handleInsertBlankPage = useCallback(
-    (style: BlankPageStyle, explicitIndex?: number) => {
+    (
+      style: BlankPageStyle,
+      explicitIndex?: number,
+      sizePreset: BlankPageSizePreset = "match",
+      orientation?: PageOrientation,
+    ) => {
       const refPage = pages[0];
-      const w = refPage ? refPage.widthPt : 612;
-      const h = refPage ? refPage.heightPt : 792;
+      const defaultOrientation: PageOrientation =
+        refPage && refPage.widthPt > refPage.heightPt ? "landscape" : "portrait";
+      const chosenOrientation = orientation ?? defaultOrientation;
+      const dims = resolveBlankPageDimensions(sizePreset, chosenOrientation, refPage);
       const insertAt =
         explicitIndex !== undefined
           ? explicitIndex
@@ -565,13 +617,34 @@ function WorkspaceShell() {
 
       dispatch({
         type: "COMMIT_PAGES",
-        updater: (prev) => insertBlankPageAt(prev, insertAt, makeUid("note"), style, w, h),
+        updater: (prev) =>
+          insertBlankPageAt(
+            prev,
+            insertAt,
+            makeUid("note"),
+            style,
+            dims.widthPt,
+            dims.heightPt,
+            sizePreset,
+          ),
       });
       const label =
         style === "ruled" ? "ruled note page" : style === "grid" ? "grid page" : "blank page";
-      showNotice(`Added ${label} at position ${insertAt + 1}.`, "info", true);
+      showNotice(`Added ${chosenOrientation} ${label} at position ${insertAt + 1}.`, "info", true);
     },
     [dispatch, pages, selectedIds, showNotice],
+  );
+
+  const handleUpdateBlankPageFormat = useCallback(
+    (pageId: string, sizePreset: BlankPageSizePreset, orientation: PageOrientation) => {
+      const refPage = pages.find((p) => p.kind === "pdf") ?? pages[0];
+      dispatch({
+        type: "COMMIT_PAGES",
+        updater: (prev) =>
+          updateBlankPageFormat(prev, pageId, sizePreset, orientation, refPage),
+      });
+    },
+    [dispatch, pages],
   );
 
   const documentTitle = useMemo(() => {
@@ -588,13 +661,22 @@ function WorkspaceShell() {
         ? "-merged"
         : layout.pagesPerSheet > 1 || layout.customGrid
           ? `-${layout.pagesPerSheet}up`
-          : pages.some((p) => p.invertMode !== "none")
-            ? "-inverted"
-            : sources.some((s) => s.wasEncrypted)
-              ? "-unlocked"
-              : "-edited";
+          : layout.orientation !== "auto"
+            ? `-${layout.paperSize.toLowerCase()}-${layout.orientation}`
+            : pages.some((p) => p.invertMode !== "none")
+              ? "-inverted"
+              : sources.some((s) => s.wasEncrypted)
+                ? "-unlocked"
+                : "-edited";
     return `${base}${suffix}.pdf`;
-  }, [sources, layout.pagesPerSheet, layout.customGrid, pages]);
+  }, [
+    sources,
+    layout.pagesPerSheet,
+    layout.customGrid,
+    layout.orientation,
+    layout.paperSize,
+    pages,
+  ]);
 
   const livePdfPane = (
     <LivePdfPane
@@ -611,6 +693,9 @@ function WorkspaceShell() {
       previewMode={previewMode}
       onChangePreviewMode={(mode) => dispatch({ type: "SET_PREVIEW_MODE", mode })}
       layoutConfig={layout}
+      onChangeLayoutConfig={handleChangeLayoutConfig}
+      layoutEditMode={layoutEditMode}
+      onChangeLayoutEditMode={setLayoutEditMode}
       activeEdits={activeEdits}
       onLiveCropChange={handleLiveCropChange}
       chosenInvertMode={state.invertSettings.preferredMode}
@@ -620,12 +705,14 @@ function WorkspaceShell() {
       onToggleSelect={(pageId) => dispatch({ type: "TOGGLE_SELECT_PAGE", pageId })}
       onMovePage={handleMovePage}
       onReorderPages={handleReorderPages}
+      onSwapPages={handleSwapPages}
       onRotatePage={handleRotatePage}
       onToggleInvertPage={handleToggleInvertPage}
       onApplyInvertSingle={handleApplyInvertSingle}
       onDuplicatePage={handleDuplicatePage}
       onDeletePage={handleDeletePage}
       onInsertBlankPage={handleInsertBlankPage}
+      onUpdateBlankPageFormat={handleUpdateBlankPageFormat}
       onInspectPage={setInspectIndex}
     />
   );
@@ -647,6 +734,9 @@ function WorkspaceShell() {
       removingPasswordId={removingPasswordId}
       layoutConfig={layout}
       onChangeLayoutConfig={handleChangeLayoutConfig}
+      layoutEditMode={layoutEditMode}
+      onChangeLayoutEditMode={setLayoutEditMode}
+      onSwapPages={handleSwapPages}
       cropSettings={state.cropSettings}
       onChangeCropSettings={(patch) => dispatch({ type: "SET_CROP_SETTINGS", patch })}
       onLiveCropChange={handleLiveCropChange}
@@ -670,7 +760,9 @@ function WorkspaceShell() {
       onSelectByRange={handleSelectByRange}
       onDeleteByRange={handleDeleteByRange}
       onReverseOrder={handleReverseOrder}
-      onInsertBlankPage={(style) => handleInsertBlankPage(style)}
+      onInsertBlankPage={(style, sizePreset, orientation) =>
+        handleInsertBlankPage(style, undefined, sizePreset, orientation)
+      }
       onRotateSelected={handleRotateSelected}
       onInvertSelected={handleInvertSelected}
       onDeleteSelected={handleDeleteSelected}
@@ -683,7 +775,7 @@ function WorkspaceShell() {
   return (
     <div
       data-layout-mode={layoutMode}
-      className="min-h-screen flex flex-col bg-[#F8F9FB] text-slate-900"
+      className="h-dvh overflow-hidden flex flex-col bg-[#F8F9FB] text-slate-900"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
@@ -703,20 +795,21 @@ function WorkspaceShell() {
         canRedo={future.length > 0}
         onUndo={handleUndo}
         onRedo={handleRedo}
+        onGoHome={handleGoHome}
         onOpenExport={() => setExportOpen(true)}
       />
 
       {layoutMode === "split" ? (
-        /* Desktop & Tablet Horizontal: 2/3 Left Live Edited PDF + 1/3 Right Editing Options */
-        <main className="flex flex-1 min-h-0 h-[calc(100vh-3.5rem)] overflow-hidden">
-          <div className="w-2/3 min-w-0 h-full overflow-hidden">{livePdfPane}</div>
-          <div className="w-1/3 min-w-0 h-full border-l border-slate-200 overflow-hidden">
+        /* Desktop & Tablet Horizontal: 2/3 Left Live Edited PDF + 1/3 Right Editing Options (locked independently to viewport height) */
+        <main className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="w-2/3 min-w-0 min-h-0 h-full overflow-hidden">{livePdfPane}</div>
+          <div className="w-1/3 min-w-0 min-h-0 h-full border-l border-slate-200 overflow-hidden">
             {editingOptionsPane}
           </div>
         </main>
       ) : (
         /* Mobile & Tablet Vertical: Two Separated Switchable Pages (100% synced via WorkspaceProvider) */
-        <main className="flex-1 min-h-0 h-[calc(100vh-6.25rem)] overflow-hidden">
+        <main className="flex-1 min-h-0 overflow-hidden">
           {mobileScreen === "preview" ? livePdfPane : editingOptionsPane}
         </main>
       )}
@@ -760,6 +853,14 @@ function WorkspaceShell() {
           </button>
         </div>
       )}
+
+      <ConfirmHomeModal
+        open={confirmHomeOpen}
+        fileCount={sources.length}
+        pageCount={pages.length}
+        onConfirm={performResetToHome}
+        onCancel={() => setConfirmHomeOpen(false)}
+      />
 
       <PasswordModal
         open={Boolean(activeLocked)}

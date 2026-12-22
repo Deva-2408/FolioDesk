@@ -17,6 +17,10 @@ export function clearThumbnailCacheForSource(sourceId: string): void {
   }
 }
 
+export function clearAllThumbnailCache(): void {
+  thumbnailCache.clear();
+}
+
 interface PageThumbnailProps {
   page: PdfPageItem;
   sourcesById: ReadonlyMap<string, SourceDocument>;
@@ -46,7 +50,8 @@ export function PageThumbnail({
       : "full";
 
   const source = sourcesById.get(page.sourceId);
-  const cacheKey = `${page.sourceId}:${source?.byteLength ?? 0}:${page.sourcePageIndex}:${page.blankStyle ?? ""}:${page.rotation}:${cropKey}:${targetWidthPx}:${
+  const dimsKey = `${Math.round(page.widthPt)}x${Math.round(page.heightPt)}`;
+  const cacheKey = `${page.sourceId}:${source?.byteLength ?? 0}:${page.sourcePageIndex}:${page.blankStyle ?? ""}:${dimsKey}:${page.rotation}:${cropKey}:${targetWidthPx}:${
     exactPixelInvert ? effectiveInvert : "raw"
   }`;
 

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
   ArrowUp,
   ChevronLeft,
   ChevronRight,
@@ -12,25 +15,39 @@ import {
   Layers,
   List,
   Maximize2,
+  Move,
   Plus,
+  RotateCcw,
   RotateCw,
   Trash2,
 } from "lucide-react";
 import type {
   ActiveEditSummaryItem,
+  BlankPageSizePreset,
   BlankPageStyle,
   CropInsets,
   InvertMode,
+  LayoutPositionEditMode,
   NUpLayoutConfig,
+  PageOrientation,
   PdfPageItem,
   PreviewDisplayMode,
+  SlidePlacementOverride,
   SourceDocument,
   WorkspaceTab,
 } from "../types/pdf";
 import type { MoveDirection } from "../utils/pageOperations";
 import { getEffectiveDimensions } from "../utils/pageOperations";
 import { hasActiveCrop, normalizeCrop, ZERO_CROP } from "../utils/cropMath";
-import { computeImpositionPlan } from "../utils/layoutMath";
+import {
+  computeImpositionPlan,
+  DEFAULT_PLACEMENT_OVERRIDE,
+  formatPaperSizeLabel,
+  hasActiveLayoutCustomization,
+  hasActivePlacementOverride,
+  hasPlacementOverrides,
+  normalizePlacementOverride,
+} from "../utils/layoutMath";
 import type { SampleDeckId } from "../utils/samplePdfs";
 import { EmptyDropzone } from "./EmptyDropzone";
 import { PageThumbnail } from "./PageThumbnail";
@@ -48,6 +65,9 @@ interface LivePdfPaneProps {
   previewMode: PreviewDisplayMode;
   onChangePreviewMode: (mode: PreviewDisplayMode) => void;
   layoutConfig: NUpLayoutConfig;
+  onChangeLayoutConfig: (next: NUpLayoutConfig, recordHistory?: boolean) => void;
+  layoutEditMode: LayoutPositionEditMode;
+  onChangeLayoutEditMode: (mode: LayoutPositionEditMode) => void;
   activeEdits: ActiveEditSummaryItem[];
   onLiveCropChange: (next: CropInsets, recordHistory: boolean) => void;
   chosenInvertMode: Exclude<InvertMode, "none">;
@@ -57,12 +77,18 @@ interface LivePdfPaneProps {
   onToggleSelect: (pageId: string) => void;
   onMovePage: (index: number, direction: MoveDirection) => void;
   onReorderPages: (fromIndex: number, toIndex: number) => void;
+  onSwapPages: (indexA: number, indexB: number) => void;
   onRotatePage: (pageId: string) => void;
   onToggleInvertPage: (pageId: string) => void;
   onApplyInvertSingle: (pageId: string, mode: InvertMode) => void;
   onDuplicatePage: (pageId: string) => void;
   onDeletePage: (pageId: string) => void;
   onInsertBlankPage: (style: BlankPageStyle, explicitIndex?: number) => void;
+  onUpdateBlankPageFormat: (
+    pageId: string,
+    sizePreset: BlankPageSizePreset,
+    orientation: PageOrientation,
+  ) => void;
   onInspectPage: (index: number) => void;
 }
 
@@ -77,6 +103,9 @@ export function LivePdfPane({
   previewMode,
   onChangePreviewMode,
   layoutConfig,
+  onChangeLayoutConfig,
+  layoutEditMode,
+  onChangeLayoutEditMode,
   activeEdits,
   onLiveCropChange,
   chosenInvertMode,
@@ -86,17 +115,38 @@ export function LivePdfPane({
   onToggleSelect,
   onMovePage,
   onReorderPages,
+  onSwapPages,
   onRotatePage,
   onToggleInvertPage,
   onApplyInvertSingle,
   onDuplicatePage,
   onDeletePage,
   onInsertBlankPage,
+  onUpdateBlankPageFormat,
   onInspectPage,
 }: LivePdfPaneProps) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [swapDragIndex, setSwapDragIndex] = useState<number | null>(null);
+  const [swapOverIndex, setSwapOverIndex] = useState<number | null>(null);
   const insertPdfInputRef = useRef<HTMLInputElement>(null);
+
+  const layoutConfigRef = useRef(layoutConfig);
+  layoutConfigRef.current = layoutConfig;
+  const onChangeLayoutConfigRef = useRef(onChangeLayoutConfig);
+  onChangeLayoutConfigRef.current = onChangeLayoutConfig;
+
+  const slideDragRef = useRef<{
+    mode: "move" | "resize";
+    pageId: string;
+    startX: number;
+    startY: number;
+    startOverride: SlidePlacementOverride;
+    sheetRect: DOMRect;
+    baseWidthPx: number;
+    baseHeightPx: number;
+    hasRecordedHistory: boolean;
+  } | null>(null);
 
   const safeIndex = Math.min(activePageIndex, Math.max(0, pages.length - 1));
   const activePage = pages[safeIndex];
@@ -157,6 +207,58 @@ export function LivePdfPane({
     };
   }, [onLiveCropChange]);
 
+  useEffect(() => {
+    const onSlidePointerMove = (e: PointerEvent) => {
+      const sd = slideDragRef.current;
+      if (!sd) return;
+      const dxPx = e.clientX - sd.startX;
+      const dyPx = e.clientY - sd.startY;
+      let nextOv: SlidePlacementOverride;
+      if (sd.mode === "move") {
+        nextOv = normalizePlacementOverride({
+          ...sd.startOverride,
+          offsetX: sd.startOverride.offsetX + dxPx / Math.max(1, sd.sheetRect.width),
+          offsetY: sd.startOverride.offsetY + dyPx / Math.max(1, sd.sheetRect.height),
+        });
+      } else {
+        const deltaScale =
+          dxPx / Math.max(16, sd.baseWidthPx) + dyPx / Math.max(16, sd.baseHeightPx);
+        nextOv = normalizePlacementOverride({
+          ...sd.startOverride,
+          scale: sd.startOverride.scale + deltaScale,
+        });
+      }
+      const curLayout = layoutConfigRef.current;
+      const nextOverrides = { ...(curLayout.placementOverrides ?? {}) };
+      if (hasActivePlacementOverride(nextOv)) {
+        nextOverrides[sd.pageId] = nextOv;
+      } else {
+        delete nextOverrides[sd.pageId];
+      }
+      const recordHistory = !sd.hasRecordedHistory;
+      sd.hasRecordedHistory = true;
+      onChangeLayoutConfigRef.current(
+        {
+          ...curLayout,
+          placementOverrides:
+            Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+        },
+        recordHistory,
+      );
+    };
+
+    const onSlidePointerUp = () => {
+      slideDragRef.current = null;
+    };
+
+    window.addEventListener("pointermove", onSlidePointerMove);
+    window.addEventListener("pointerup", onSlidePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onSlidePointerMove);
+      window.removeEventListener("pointerup", onSlidePointerUp);
+    };
+  }, []);
+
   const startCropDrag = (handle: DragHandle) => (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -188,12 +290,57 @@ export function LivePdfPane({
     );
   }
 
-  const isSheetLayoutConfigured =
-    layoutConfig.pagesPerSheet > 1 ||
-    layoutConfig.customGrid ||
-    layoutConfig.noteLines ||
-    layoutConfig.watermarkText.trim().length > 0 ||
-    layoutConfig.pageNumbers !== "none";
+  const isSheetLayoutConfigured = hasActiveLayoutCustomization(layoutConfig);
+
+  const renderBlankFormatControls = (page: PdfPageItem, compact = false) => {
+    if (page.kind !== "blank") return null;
+    const eff = getEffectiveDimensions(page);
+    const isLandscape = eff.width > eff.height;
+    const preset: BlankPageSizePreset = page.blankSizePreset ?? "match";
+    return (
+      <div
+        className="flex items-center gap-1 shrink-0"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <select
+          aria-label="Blank page size"
+          value={preset}
+          onChange={(e) =>
+            onUpdateBlankPageFormat(
+              page.id,
+              e.target.value as BlankPageSizePreset,
+              isLandscape ? "landscape" : "portrait",
+            )
+          }
+          className={`rounded border border-slate-200 bg-white text-slate-700 font-medium focus:border-blue-500 focus:outline-none ${
+            compact ? "px-1 py-0.5 text-[10px]" : "px-1.5 py-0.5 text-[11px]"
+          }`}
+        >
+          <option value="match">Match</option>
+          <option value="A4">A4</option>
+          <option value="LETTER">Letter</option>
+        </select>
+        <button
+          type="button"
+          onClick={() =>
+            onUpdateBlankPageFormat(
+              page.id,
+              preset,
+              isLandscape ? "portrait" : "landscape",
+            )
+          }
+          title={isLandscape ? "Switch to Portrait" : "Switch to Landscape"}
+          aria-label={`Switch blank page to ${isLandscape ? "Portrait" : "Landscape"}`}
+          className={`inline-flex items-center gap-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 font-medium whitespace-nowrap ${
+            compact ? "px-1.5 py-0.5 text-[10px]" : "px-1.5 py-0.5 text-[11px]"
+          }`}
+        >
+          <RotateCw className="h-2.5 w-2.5" />
+          <span>{isLandscape ? "Landscape" : "Portrait"}</span>
+        </button>
+      </div>
+    );
+  };
 
   const impositionPlan =
     activeTab === "layout" || previewMode === "sheets"
@@ -277,7 +424,7 @@ export function LivePdfPane({
         </div>
         {renderSyncedEditsStrip()}
 
-        <div className="flex-1 overflow-y-auto desk-surface p-4 lg:p-6">
+        <div className="flex-1 overflow-y-auto overscroll-contain desk-surface p-4 lg:p-6">
           <div className="max-w-4xl mx-auto space-y-6">
             <div className="flex justify-center">
               <div
@@ -466,55 +613,102 @@ export function LivePdfPane({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              {layoutConfig.paperSize}{" "}
+              {formatPaperSizeLabel(layoutConfig.paperSize)}{" "}
               {impositionPlan.sheetWidth > impositionPlan.sheetHeight ? "Landscape" : "Portrait"}
             </span>
           </div>
 
-          {activeTab !== "layout" && (
-            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
-              <button
-                type="button"
-                onClick={() => onChangePreviewMode("document")}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
+          <div className="flex flex-wrap items-center gap-2">
+            {(pages.length > 1 || hasPlacementOverrides(layoutConfig.placementOverrides)) && (
+              <div
+                className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-lg"
+                role="group"
+                aria-label="Layout slide positioning mode"
               >
-                <FileText className="h-3.5 w-3.5" />
-                <span>Document</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangePreviewMode("grid")}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span>Grid</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangePreviewMode("list")}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
-              >
-                <List className="h-3.5 w-3.5" />
-                <span>List</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed="true"
-                onClick={() => onChangePreviewMode("sheets")}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md bg-white text-blue-700 shadow-xs"
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>Sheets</span>
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  aria-pressed={layoutEditMode === "swap"}
+                  onClick={() => onChangeLayoutEditMode("swap")}
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    layoutEditMode === "swap"
+                      ? "bg-white text-slate-900 shadow-xs font-semibold"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                  <span>Swap Slots</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={layoutEditMode === "free"}
+                  onClick={() => onChangeLayoutEditMode("free")}
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    layoutEditMode === "free"
+                      ? "bg-white text-blue-700 shadow-xs font-semibold"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Move className="h-3.5 w-3.5" />
+                  <span>Move / Resize</span>
+                </button>
+              </div>
+            )}
+
+            {activeTab !== "layout" && (
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => onChangePreviewMode("document")}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>Document</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePreviewMode("grid")}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <span>Grid</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePreviewMode("list")}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900"
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span>List</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed="true"
+                  onClick={() => onChangePreviewMode("sheets")}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md bg-white text-blue-700 shadow-xs"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>Sheets</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
         {renderSyncedEditsStrip()}
 
-        <div className="flex-1 overflow-y-auto desk-surface p-4 lg:p-6">
+        <div className="flex-1 overflow-y-auto overscroll-contain desk-surface p-4 lg:p-6">
           <div className="max-w-4xl mx-auto space-y-7">
+            {pages.length > 1 && (
+              <p className="text-[11px] text-slate-500 text-center">
+                {layoutEditMode === "swap"
+                  ? "Drag any slide onto another slide (even across sheets) to swap positions, or use ← / → arrows."
+                  : "Drag any slide to reposition it freely inside the sheet, or drag its bottom-right handle to resize."}
+              </p>
+            )}
             {impositionPlan.sheets.map((sheet) => {
               const aspect = `${sheet.sheetWidth} / ${sheet.sheetHeight}`;
+              const maxWidthFor640Height = Math.round(
+                (640 * sheet.sheetWidth) / sheet.sheetHeight,
+              );
               return (
                 <div key={sheet.sheetIndex} className="space-y-2">
                   <div className="flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
@@ -529,32 +723,166 @@ export function LivePdfPane({
 
                   <div
                     data-testid={`imposed-sheet-${sheet.sheetIndex + 1}`}
-                    className="relative w-full bg-white rounded-md shadow-sm border border-slate-300 overflow-hidden"
+                    data-sheet-id={`sheet-${sheet.sheetIndex + 1}`}
+                    className="relative bg-white rounded-md shadow-sm border border-slate-300 overflow-hidden"
                     style={{
                       aspectRatio: aspect,
-                      maxHeight: "640px",
+                      width: `min(100%, ${maxWidthFor640Height}px)`,
                       marginInline: "auto",
                     }}
                   >
                     {sheet.placements.map((placement) => {
                       const page = pages[placement.pageIndex];
+                      const isSelectedSlide = placement.pageIndex === safeIndex;
+                      const isSwapTarget =
+                        layoutEditMode === "swap" &&
+                        swapOverIndex === placement.pageIndex &&
+                        swapDragIndex !== null &&
+                        swapDragIndex !== placement.pageIndex;
+
                       const leftPct = (placement.drawX / sheet.sheetWidth) * 100;
                       const topPct = (placement.drawY / sheet.sheetHeight) * 100;
                       const widthPct = (placement.drawWidth / sheet.sheetWidth) * 100;
                       const heightPct = (placement.drawHeight / sheet.sheetHeight) * 100;
 
+                      const baseLeftPct = (placement.baseDrawX / sheet.sheetWidth) * 100;
+                      const baseTopPct = (placement.baseDrawY / sheet.sheetHeight) * 100;
+                      const baseWidthPct = (placement.baseDrawWidth / sheet.sheetWidth) * 100;
+                      const baseHeightPct = (placement.baseDrawHeight / sheet.sheetHeight) * 100;
+
+                      const startFreeDrag =
+                        (mode: "move" | "resize") => (e: React.PointerEvent) => {
+                          if (layoutEditMode !== "free") return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onChangeActivePageIndex(placement.pageIndex);
+                          const sheetEl = e.currentTarget.closest(
+                            `[data-testid="imposed-sheet-${sheet.sheetIndex + 1}"]`,
+                          ) as HTMLElement | null;
+                          if (!sheetEl) return;
+                          const sheetRect = sheetEl.getBoundingClientRect();
+                          const startOverride = normalizePlacementOverride(
+                            layoutConfig.placementOverrides?.[page.id] ??
+                              DEFAULT_PLACEMENT_OVERRIDE,
+                          );
+                          slideDragRef.current = {
+                            mode,
+                            pageId: page.id,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            startOverride,
+                            sheetRect,
+                            baseWidthPx:
+                              (placement.baseDrawWidth / sheet.sheetWidth) * sheetRect.width,
+                            baseHeightPx:
+                              (placement.baseDrawHeight / sheet.sheetHeight) * sheetRect.height,
+                            hasRecordedHistory: false,
+                          };
+                        };
+
                       return (
-                        <div key={`${sheet.sheetIndex}-${placement.pageIndex}`}>
+                        <div key={`${sheet.sheetIndex}-${page.id}`}>
+                          {layoutEditMode === "free" &&
+                            placement.isAdjusted &&
+                            isSelectedSlide && (
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  position: "absolute",
+                                  left: `${baseLeftPct}%`,
+                                  top: `${baseTopPct}%`,
+                                  width: `${baseWidthPct}%`,
+                                  height: `${baseHeightPct}%`,
+                                }}
+                                className="pointer-events-none border border-dashed border-blue-400/80 bg-blue-50/20"
+                              />
+                            )}
+
                           <div
+                            data-testid={`sheet-slide-${placement.pageIndex + 1}`}
+                            draggable={layoutEditMode === "swap"}
+                            onClick={() => onChangeActivePageIndex(placement.pageIndex)}
+                            onPointerDown={
+                              layoutEditMode === "free" ? startFreeDrag("move") : undefined
+                            }
+                            onDragStart={
+                              layoutEditMode === "swap"
+                                ? (e) => {
+                                    setSwapDragIndex(placement.pageIndex);
+                                    e.dataTransfer.effectAllowed = "move";
+                                    e.dataTransfer.setData(
+                                      "text/plain",
+                                      String(placement.pageIndex),
+                                    );
+                                  }
+                                : undefined
+                            }
+                            onDragOver={
+                              layoutEditMode === "swap"
+                                ? (e) => {
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = "move";
+                                    if (swapOverIndex !== placement.pageIndex) {
+                                      setSwapOverIndex(placement.pageIndex);
+                                    }
+                                  }
+                                : undefined
+                            }
+                            onDragLeave={
+                              layoutEditMode === "swap"
+                                ? () => {
+                                    if (swapOverIndex === placement.pageIndex) {
+                                      setSwapOverIndex(null);
+                                    }
+                                  }
+                                : undefined
+                            }
+                            onDrop={
+                              layoutEditMode === "swap"
+                                ? (e) => {
+                                    e.preventDefault();
+                                    const transferRaw = e.dataTransfer.getData("text/plain");
+                                    const transferIdx = transferRaw
+                                      ? Number.parseInt(transferRaw, 10)
+                                      : Number.NaN;
+                                    const fromIdx =
+                                      swapDragIndex !== null
+                                        ? swapDragIndex
+                                        : Number.isInteger(transferIdx)
+                                          ? transferIdx
+                                          : null;
+                                    if (fromIdx !== null && fromIdx !== placement.pageIndex) {
+                                      onSwapPages(fromIdx, placement.pageIndex);
+                                    }
+                                    setSwapDragIndex(null);
+                                    setSwapOverIndex(null);
+                                  }
+                                : undefined
+                            }
+                            onDragEnd={() => {
+                              setSwapDragIndex(null);
+                              setSwapOverIndex(null);
+                            }}
                             style={{
                               position: "absolute",
                               left: `${leftPct}%`,
                               top: `${topPct}%`,
                               width: `${widthPct}%`,
                               height: `${heightPct}%`,
+                              zIndex: isSelectedSlide ? 10 : 1,
                             }}
-                            className={`overflow-hidden ${
-                              layoutConfig.drawBorders ? "ring-1 ring-slate-300" : ""
+                            className={`group overflow-visible select-none ${
+                              layoutEditMode === "free"
+                                ? "cursor-grab active:cursor-grabbing touch-none"
+                                : "cursor-move"
+                            } ${
+                              isSwapTarget
+                                ? "ring-2 ring-blue-500 ring-offset-1"
+                                : isSelectedSlide && (pages.length > 1 || placement.isAdjusted)
+                                  ? "ring-2 ring-blue-500/80"
+                                  : layoutConfig.drawBorders
+                                    ? "ring-1 ring-slate-300"
+                                    : ""
                             }`}
                           >
                             <PageThumbnail
@@ -562,12 +890,86 @@ export function LivePdfPane({
                               sourcesById={sourcesById}
                               targetWidthPx={340}
                               exactPixelInvert
-                              className="w-full h-full"
+                              className="w-full h-full pointer-events-none"
                               alt={`Slide ${placement.pageIndex + 1} on sheet ${sheet.sheetIndex + 1}`}
                             />
-                            <span className="absolute bottom-1 right-1 bg-slate-900/75 text-white text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded">
+
+                            {/* Slide index pill */}
+                            <span className="absolute bottom-1 right-1 bg-slate-900/75 text-white text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded pointer-events-none">
                               {placement.pageIndex + 1}
                             </span>
+
+                            {/* Swap mode quick arrows */}
+                            {layoutEditMode === "swap" && pages.length > 1 && (
+                              <div
+                                className="absolute top-1 left-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={placement.pageIndex === 0}
+                                  aria-label={`Swap slide ${placement.pageIndex + 1} earlier`}
+                                  onClick={() =>
+                                    onSwapPages(placement.pageIndex, placement.pageIndex - 1)
+                                  }
+                                  className="h-5 w-5 inline-flex items-center justify-center rounded bg-slate-900/80 text-white hover:bg-blue-600 disabled:opacity-30"
+                                >
+                                  <ArrowLeft className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={placement.pageIndex >= pages.length - 1}
+                                  aria-label={`Swap slide ${placement.pageIndex + 1} later`}
+                                  onClick={() =>
+                                    onSwapPages(placement.pageIndex, placement.pageIndex + 1)
+                                  }
+                                  className="h-5 w-5 inline-flex items-center justify-center rounded bg-slate-900/80 text-white hover:bg-blue-600 disabled:opacity-30"
+                                >
+                                  <ArrowRight className="h-3 w-3" />
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Free Move / Resize mode controls */}
+                            {layoutEditMode === "free" && isSelectedSlide && (
+                              <>
+                                {placement.isAdjusted && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Reset slide ${placement.pageIndex + 1} position`}
+                                    title="Reset to grid"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const nextOverrides = {
+                                        ...(layoutConfig.placementOverrides ?? {}),
+                                      };
+                                      delete nextOverrides[page.id];
+                                      onChangeLayoutConfig(
+                                        {
+                                          ...layoutConfig,
+                                          placementOverrides:
+                                            Object.keys(nextOverrides).length > 0
+                                              ? nextOverrides
+                                              : undefined,
+                                        },
+                                        true,
+                                      );
+                                    }}
+                                    className="absolute -top-2.5 -right-2.5 h-5 w-5 inline-flex items-center justify-center rounded-full bg-slate-900 text-white border border-white shadow hover:bg-blue-600"
+                                  >
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  aria-label={`Resize slide ${placement.pageIndex + 1}`}
+                                  title="Drag to resize"
+                                  onPointerDown={startFreeDrag("resize")}
+                                  className="absolute -bottom-2 -right-2 h-4 w-4 rounded-sm bg-blue-600 border-2 border-white shadow cursor-nwse-resize touch-none"
+                                />
+                              </>
+                            )}
                           </div>
 
                           {placement.noteArea && (
@@ -687,7 +1089,7 @@ export function LivePdfPane({
         </div>
         {renderSyncedEditsStrip()}
 
-        <div className="flex-1 overflow-y-auto desk-surface p-4 lg:p-6">
+        <div className="flex-1 overflow-y-auto overscroll-contain desk-surface p-4 lg:p-6">
           <div className="max-w-5xl mx-auto space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
               <div className="space-y-2">
@@ -814,7 +1216,7 @@ export function LivePdfPane({
         </div>
         {renderSyncedEditsStrip()}
 
-        <div className="flex-1 overflow-y-auto desk-surface p-4 lg:p-6">
+        <div className="flex-1 overflow-y-auto overscroll-contain desk-surface p-4 lg:p-6">
           <div className="max-w-3xl mx-auto space-y-6">
             <div className="rounded-xl bg-white p-3 border border-slate-200 shadow-sm">
               <PageThumbnail
@@ -977,7 +1379,7 @@ export function LivePdfPane({
       {renderSyncedEditsStrip()}
 
       {/* Live Scrollable Canvas */}
-      <div className="flex-1 overflow-y-auto desk-surface p-4 lg:p-6">
+      <div className="flex-1 overflow-y-auto overscroll-contain desk-surface p-4 lg:p-6">
         {previewMode === "document" ? (
           <div data-testid="live-document-stream" className="max-w-3xl mx-auto space-y-6">
             {pages.map((page, index) => {
@@ -1052,6 +1454,7 @@ export function LivePdfPane({
                           · Cropped
                         </span>
                       )}
+                      {renderBlankFormatControls(page)}
                     </div>
 
                     <div
@@ -1266,9 +1669,14 @@ export function LivePdfPane({
                   </div>
 
                   <div
-                    className="px-2 py-1.5 border-t border-slate-100 bg-white flex items-center justify-between gap-1"
+                    className="px-2 py-1.5 border-t border-slate-100 bg-white flex flex-wrap items-center justify-between gap-1"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {page.kind === "blank" && (
+                      <div className="w-full pb-1 mb-0.5 border-b border-slate-100 flex justify-end">
+                        {renderBlankFormatControls(page, true)}
+                      </div>
+                    )}
                     <div className="flex items-center gap-0.5">
                       <button
                         type="button"
@@ -1437,6 +1845,7 @@ export function LivePdfPane({
                     className="flex items-center gap-1 shrink-0"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {renderBlankFormatControls(page, true)}
                     <button
                       type="button"
                       disabled={index === 0}
