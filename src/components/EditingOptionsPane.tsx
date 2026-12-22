@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowRight,
   ArrowUpDown,
   Check,
@@ -19,6 +20,7 @@ import {
   LayoutGrid,
   Loader2,
   Lock,
+  Move,
   RotateCcw,
   RotateCw,
   ScanText,
@@ -31,6 +33,7 @@ import {
 } from "lucide-react";
 import type {
   AiStudioState,
+  BlankPageSizePreset,
   BlankPageStyle,
   CropInsets,
   CropSettingsState,
@@ -38,12 +41,15 @@ import type {
   InvertMode,
   InvertSettingsState,
   LayoutDirection,
+  LayoutPositionEditMode,
   NUpLayoutConfig,
   OcrSettingsState,
   PageNumberPosition,
+  PageOrientation,
   PaperSizeKey,
   PdfPageItem,
   SheetOrientation,
+  SlidePlacementOverride,
   SourceDocument,
   WorkspaceTab,
 } from "../types/pdf";
@@ -53,7 +59,16 @@ import {
   normalizeCrop,
   ZERO_CROP,
 } from "../utils/cropMath";
-import { computeImpositionPlan, DEFAULT_LAYOUT_CONFIG } from "../utils/layoutMath";
+import {
+  computeImpositionPlan,
+  DEFAULT_LAYOUT_CONFIG,
+  DEFAULT_PLACEMENT_OVERRIDE,
+  formatPaperSizeLabel,
+  hasActiveLayoutCustomization,
+  hasActivePlacementOverride,
+  hasPlacementOverrides,
+  normalizePlacementOverride,
+} from "../utils/layoutMath";
 import { getEffectiveDimensions } from "../utils/pageOperations";
 import {
   extractEmbeddedPageText,
@@ -80,6 +95,9 @@ interface EditingOptionsPaneProps {
   removingPasswordId: string | null;
   layoutConfig: NUpLayoutConfig;
   onChangeLayoutConfig: (next: NUpLayoutConfig, recordHistory?: boolean) => void;
+  layoutEditMode: LayoutPositionEditMode;
+  onChangeLayoutEditMode: (mode: LayoutPositionEditMode) => void;
+  onSwapPages: (indexA: number, indexB: number) => void;
   cropSettings: CropSettingsState;
   onChangeCropSettings: (patch: Partial<CropSettingsState>) => void;
   onLiveCropChange: (crop: CropInsets | undefined, recordHistory: boolean) => void;
@@ -101,7 +119,11 @@ interface EditingOptionsPaneProps {
   onSelectByRange: (rangeText: string) => string | null;
   onDeleteByRange: (rangeText: string) => string | null;
   onReverseOrder: () => void;
-  onInsertBlankPage: (style: BlankPageStyle) => void;
+  onInsertBlankPage: (
+    style: BlankPageStyle,
+    sizePreset: BlankPageSizePreset,
+    orientation: PageOrientation,
+  ) => void;
   onRotateSelected: () => void;
   onInvertSelected: () => void;
   onDeleteSelected: () => void;
@@ -176,6 +198,9 @@ export function EditingOptionsPane({
   removingPasswordId,
   layoutConfig,
   onChangeLayoutConfig,
+  layoutEditMode,
+  onChangeLayoutEditMode,
+  onSwapPages,
   cropSettings,
   onChangeCropSettings,
   onLiveCropChange,
@@ -211,6 +236,9 @@ export function EditingOptionsPane({
   const [deleteRangeInput, setDeleteRangeInput] = useState("");
   const [deleteRangeError, setDeleteRangeError] = useState<string | null>(null);
   const [blankStyle, setBlankStyle] = useState<BlankPageStyle>("ruled");
+  const [blankSizePreset, setBlankSizePreset] = useState<BlankPageSizePreset>("match");
+  const [blankOrientationOverride, setBlankOrientationOverride] =
+    useState<PageOrientation | null>(null);
 
   // OCR runtime status
   const [isOcrRunning, setIsOcrRunning] = useState(false);
@@ -221,6 +249,12 @@ export function EditingOptionsPane({
 
   const safeIndex = Math.min(activePageIndex, Math.max(0, pages.length - 1));
   const activePage = pages[safeIndex];
+  const resolvedBlankOrientation: PageOrientation =
+    blankOrientationOverride ??
+    (pages[0] && pages[0].widthPt > pages[0].heightPt ? "landscape" : "portrait");
+  const activeSlideOverride = normalizePlacementOverride(
+    activePage ? layoutConfig.placementOverrides?.[activePage.id] : DEFAULT_PLACEMENT_OVERRIDE,
+  );
   const liveCrop = normalizeCrop(activePage?.crop ?? ZERO_CROP);
 
   const protectedSources = sources.filter((s) => s.wasEncrypted);
@@ -231,6 +265,27 @@ export function EditingOptionsPane({
 
   const updateLayout = (patch: Partial<NUpLayoutConfig>, recordHistory = true) => {
     onChangeLayoutConfig({ ...layoutConfig, ...patch }, recordHistory);
+  };
+
+  const updateActiveSlideOverride = (
+    patch: Partial<SlidePlacementOverride>,
+    recordHistory = true,
+  ) => {
+    if (!activePage) return;
+    const nextOv = normalizePlacementOverride({ ...activeSlideOverride, ...patch });
+    const nextOverrides = { ...(layoutConfig.placementOverrides ?? {}) };
+    if (hasActivePlacementOverride(nextOv)) {
+      nextOverrides[activePage.id] = nextOv;
+    } else {
+      delete nextOverrides[activePage.id];
+    }
+    updateLayout(
+      {
+        placementOverrides:
+          Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+      },
+      recordHistory,
+    );
   };
 
   const updateCropEdgePct = (edge: keyof CropInsets, pctValue: number) => {
@@ -393,12 +448,7 @@ export function EditingOptionsPane({
   const tabHasActiveEdits: Record<WorkspaceTab, boolean> = {
     organize: sources.length > 1 || pages.some((p) => p.rotation !== 0),
     crop: croppedPageCount > 0,
-    layout:
-      layoutConfig.pagesPerSheet > 1 ||
-      layoutConfig.customGrid ||
-      layoutConfig.noteLines ||
-      layoutConfig.watermarkText.trim().length > 0 ||
-      layoutConfig.pageNumbers !== "none",
+    layout: hasActiveLayoutCustomization(layoutConfig),
     invert: invertedCount > 0,
     ocr: pagesWithOcr > 0,
     ai:
@@ -478,8 +528,8 @@ export function EditingOptionsPane({
         )}
       </div>
 
-      {/* Active Tool Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto">
+      {/* Active Tool Body (scrolls independently to the end of this menu only) */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6">
         {/* === 1. ORGANIZE, FILES, MERGE, ADD/DELETE & PASSWORD REMOVAL === */}
         {activeTab === "organize" && (
           <div className="divide-y divide-slate-200">
@@ -618,7 +668,7 @@ export function EditingOptionsPane({
                 Add &amp; Delete Pages
               </h2>
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <label
                   htmlFor="blank-style-select"
                   className="block text-[11px] font-medium text-slate-600"
@@ -639,12 +689,50 @@ export function EditingOptionsPane({
                   <button
                     type="button"
                     disabled={pages.length === 0}
-                    onClick={() => onInsertBlankPage(blankStyle)}
+                    onClick={() =>
+                      onInsertBlankPage(blankStyle, blankSizePreset, resolvedBlankOrientation)
+                    }
                     className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-40 shrink-0"
                   >
                     <FilePlus className="h-3.5 w-3.5" />
                     <span>Add Page</span>
                   </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <select
+                    aria-label="New note page size"
+                    value={blankSizePreset}
+                    onChange={(e) => setBlankSizePreset(e.target.value as BlankPageSizePreset)}
+                    className="flex-1 min-w-[100px] rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] text-slate-800 focus:border-blue-500 focus:outline-none"
+                  >
+                    <option value="match">Match Doc</option>
+                    <option value="A4">A4</option>
+                    <option value="LETTER">US Letter</option>
+                  </select>
+                  <div
+                    className="flex-1 min-w-[126px] grid grid-cols-2 gap-0.5 p-0.5 bg-slate-100 rounded-lg"
+                    role="group"
+                    aria-label="New note page orientation"
+                  >
+                    {(["portrait", "landscape"] as PageOrientation[]).map((orient) => {
+                      const active = resolvedBlankOrientation === orient;
+                      return (
+                        <button
+                          key={orient}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setBlankOrientationOverride(orient)}
+                          className={`py-1 px-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                            active
+                              ? "bg-white text-slate-900 shadow-xs font-semibold"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          {orient === "portrait" ? "Portrait" : "Landscape"}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1185,6 +1273,210 @@ export function EditingOptionsPane({
                     <option value="landscape">Landscape</option>
                   </select>
                 </div>
+              </div>
+              {!layoutConfig.customGrid &&
+                layoutConfig.pagesPerSheet === 1 &&
+                layoutConfig.orientation === "auto" && (
+                  <p className="-mt-3 text-[11px] text-slate-500">
+                    Select Portrait/Landscape or N-up to apply {formatPaperSizeLabel(layoutConfig.paperSize)} sheet sizing on export.
+                  </p>
+                )}
+
+              {/* Slide Position Editing (Swap Slots & Freeform Move/Resize) */}
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">Slide positions</span>
+                  {hasPlacementOverrides(layoutConfig.placementOverrides) && (
+                    <button
+                      type="button"
+                      onClick={() => updateLayout({ placementOverrides: undefined }, true)}
+                      className="text-[11px] font-medium text-blue-700 hover:text-blue-900 underline underline-offset-2"
+                    >
+                      Reset all
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    aria-pressed={layoutEditMode === "swap"}
+                    onClick={() => onChangeLayoutEditMode("swap")}
+                    className={`inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      layoutEditMode === "swap"
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                    <span>Swap Slots</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={layoutEditMode === "free"}
+                    onClick={() => onChangeLayoutEditMode("free")}
+                    className={`inline-flex items-center justify-center gap-1.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      layoutEditMode === "free"
+                        ? "bg-white text-blue-700 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <Move className="h-3.5 w-3.5" />
+                    <span>Move / Resize</span>
+                  </button>
+                </div>
+
+                {activePage && (
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-mono tabular-nums">
+                    <button
+                      type="button"
+                      disabled={safeIndex === 0}
+                      onClick={() => onChangeActivePageIndex(Math.max(0, safeIndex - 1))}
+                      aria-label="Previous slide"
+                      className="h-6 w-6 inline-flex items-center justify-center rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-35"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="font-semibold text-slate-900">
+                      Page {safeIndex + 1} / {pages.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeIndex >= pages.length - 1}
+                      onClick={() =>
+                        onChangeActivePageIndex(Math.min(pages.length - 1, safeIndex + 1))
+                      }
+                      aria-label="Next slide"
+                      className="h-6 w-6 inline-flex items-center justify-center rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-35"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {layoutEditMode === "swap" ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeIndex === 0}
+                        onClick={() => {
+                          onSwapPages(safeIndex, safeIndex - 1);
+                          onChangeActivePageIndex(safeIndex - 1);
+                        }}
+                        className="py-1.5 px-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        ← Swap Earlier
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeIndex >= pages.length - 1}
+                        onClick={() => {
+                          onSwapPages(safeIndex, safeIndex + 1);
+                          onChangeActivePageIndex(safeIndex + 1);
+                        }}
+                        className="py-1.5 px-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        Swap Later →
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      Drag slides on the preview sheet (even across sheets) to swap their grid slots. Changes stay synced with Organize.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="flex justify-between text-xs mb-1">
+                        <label htmlFor="slide-offset-x" className="font-medium text-slate-700">
+                          Horizontal offset (X)
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          {Math.round(activeSlideOverride.offsetX * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="slide-offset-x"
+                        type="range"
+                        min={-80}
+                        max={80}
+                        step={1}
+                        value={Math.round(activeSlideOverride.offsetX * 100)}
+                        onPointerDown={() => updateActiveSlideOverride({}, true)}
+                        onChange={(e) =>
+                          updateActiveSlideOverride(
+                            { offsetX: Number(e.target.value) / 100 },
+                            false,
+                          )
+                        }
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-xs mb-1">
+                        <label htmlFor="slide-offset-y" className="font-medium text-slate-700">
+                          Vertical offset (Y)
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          {Math.round(activeSlideOverride.offsetY * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="slide-offset-y"
+                        type="range"
+                        min={-80}
+                        max={80}
+                        step={1}
+                        value={Math.round(activeSlideOverride.offsetY * 100)}
+                        onPointerDown={() => updateActiveSlideOverride({}, true)}
+                        onChange={(e) =>
+                          updateActiveSlideOverride(
+                            { offsetY: Number(e.target.value) / 100 },
+                            false,
+                          )
+                        }
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-xs mb-1">
+                        <label htmlFor="slide-scale" className="font-medium text-slate-700">
+                          Scale
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          {Math.round(activeSlideOverride.scale * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="slide-scale"
+                        type="range"
+                        min={30}
+                        max={200}
+                        step={2}
+                        value={Math.round(activeSlideOverride.scale * 100)}
+                        onPointerDown={() => updateActiveSlideOverride({}, true)}
+                        onChange={(e) =>
+                          updateActiveSlideOverride(
+                            { scale: Number(e.target.value) / 100 },
+                            false,
+                          )
+                        }
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!hasActivePlacementOverride(activeSlideOverride)}
+                      onClick={() =>
+                        updateActiveSlideOverride({ offsetX: 0, offsetY: 0, scale: 1 }, true)
+                      }
+                      className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Reset Page {safeIndex + 1} Position</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-3 pt-2 border-t border-slate-100">

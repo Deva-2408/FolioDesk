@@ -1,10 +1,73 @@
-import type { NUpLayoutConfig, PaperSizeKey, PdfPageItem } from "../types/pdf";
+import type {
+  NUpLayoutConfig,
+  PaperSizeKey,
+  PdfPageItem,
+  SlidePlacementOverride,
+} from "../types/pdf";
 import { getCroppedDimensions } from "./cropMath";
 
 export const PAPER_DIMENSIONS_PT: Record<PaperSizeKey, { width: number; height: number }> = {
   A4: { width: 595.28, height: 841.89 },
   LETTER: { width: 612, height: 792 },
 };
+
+export const DEFAULT_PLACEMENT_OVERRIDE: SlidePlacementOverride = {
+  offsetX: 0,
+  offsetY: 0,
+  scale: 1,
+};
+
+export function formatPaperSizeLabel(paperSize: PaperSizeKey): string {
+  return paperSize === "LETTER" ? "US Letter" : "A4";
+}
+
+export function normalizePlacementOverride(
+  input?: Partial<SlidePlacementOverride> | null,
+): SlidePlacementOverride {
+  if (!input) return { ...DEFAULT_PLACEMENT_OVERRIDE };
+  const rawX = Number.isFinite(input.offsetX) ? (input.offsetX as number) : 0;
+  const rawY = Number.isFinite(input.offsetY) ? (input.offsetY as number) : 0;
+  const rawScale = Number.isFinite(input.scale) ? (input.scale as number) : 1;
+  return {
+    offsetX: Math.round(Math.max(-0.85, Math.min(0.85, rawX)) * 1000) / 1000,
+    offsetY: Math.round(Math.max(-0.85, Math.min(0.85, rawY)) * 1000) / 1000,
+    scale: Math.round(Math.max(0.3, Math.min(2.0, rawScale)) * 1000) / 1000,
+  };
+}
+
+export function hasActivePlacementOverride(override?: SlidePlacementOverride | null): boolean {
+  if (!override) return false;
+  return (
+    Math.abs(override.offsetX) > 0.001 ||
+    Math.abs(override.offsetY) > 0.001 ||
+    Math.abs(override.scale - 1) > 0.005
+  );
+}
+
+export function hasPlacementOverrides(
+  overrides?: Record<string, SlidePlacementOverride> | null,
+): boolean {
+  if (!overrides) return false;
+  return Object.values(overrides).some((ov) => hasActivePlacementOverride(ov));
+}
+
+export function isSheetImpositionActive(layout: NUpLayoutConfig): boolean {
+  return (
+    layout.customGrid ||
+    layout.pagesPerSheet > 1 ||
+    layout.noteLines ||
+    layout.orientation !== "auto"
+  );
+}
+
+export function hasActiveLayoutCustomization(layout: NUpLayoutConfig): boolean {
+  return (
+    isSheetImpositionActive(layout) ||
+    layout.watermarkText.trim().length > 0 ||
+    layout.pageNumbers !== "none" ||
+    hasPlacementOverrides(layout.placementOverrides)
+  );
+}
 
 export interface ImposedCellPlacement {
   pageIndex: number; // index into input pages array
@@ -16,11 +79,17 @@ export interface ImposedCellPlacement {
   cellY: number;
   cellWidth: number;
   cellHeight: number;
-  // Content draw rectangle (aspect-ratio fitted inside slide portion of cell)
+  // Base grid-fitted content draw rectangle (before placementOverrides)
+  baseDrawX: number;
+  baseDrawY: number;
+  baseDrawWidth: number;
+  baseDrawHeight: number;
+  // Final content draw rectangle (after optional freeform offset/scale override)
   drawX: number;
   drawY: number;
   drawWidth: number;
   drawHeight: number;
+  isAdjusted: boolean;
   // Optional student note lines area (inside cell)
   noteArea?: {
     x: number;
@@ -144,7 +213,9 @@ export function resolveSheetSize(
 }
 
 export function computeImpositionPlan(
-  pages: readonly Pick<PdfPageItem, "widthPt" | "heightPt" | "rotation" | "crop">[],
+  pages: readonly (Pick<PdfPageItem, "widthPt" | "heightPt" | "rotation" | "crop"> & {
+    id?: string;
+  })[],
   config: NUpLayoutConfig,
 ): ImpositionResult {
   const { cols, rows, perSheet } = resolveGridDimensions(config);
@@ -230,8 +301,42 @@ export function computeImpositionPlan(
         drawWidth = slideBoxH * pageAspect;
       }
 
-      const drawX = slideBoxX + (slideBoxW - drawWidth) / 2;
-      const drawY = slideBoxY + (slideBoxH - drawHeight) / 2;
+      const baseDrawX = slideBoxX + (slideBoxW - drawWidth) / 2;
+      const baseDrawY = slideBoxY + (slideBoxH - drawHeight) / 2;
+      const baseDrawWidth = drawWidth;
+      const baseDrawHeight = drawHeight;
+
+      const pageId = pages[pageIndex].id;
+      const rawOverride = pageId ? config.placementOverrides?.[pageId] : undefined;
+      const ov = rawOverride ? normalizePlacementOverride(rawOverride) : DEFAULT_PLACEMENT_OVERRIDE;
+      const isAdjusted = hasActivePlacementOverride(ov);
+
+      let finalDrawX = baseDrawX;
+      let finalDrawY = baseDrawY;
+      let finalDrawWidth = baseDrawWidth;
+      let finalDrawHeight = baseDrawHeight;
+
+      if (isAdjusted) {
+        finalDrawWidth = baseDrawWidth * ov.scale;
+        finalDrawHeight = baseDrawHeight * ov.scale;
+        const baseCenterX = baseDrawX + baseDrawWidth / 2;
+        const baseCenterY = baseDrawY + baseDrawHeight / 2;
+        const desiredCenterX = baseCenterX + ov.offsetX * sheetWidth;
+        const desiredCenterY = baseCenterY + ov.offsetY * sheetHeight;
+        // Clamp center so at least a usable portion of the slide remains inside sheet bounds
+        const minVisibleX = Math.min(24, finalDrawWidth * 0.25);
+        const minVisibleY = Math.min(24, finalDrawHeight * 0.25);
+        const clampedCenterX = Math.max(
+          minVisibleX - finalDrawWidth / 2,
+          Math.min(sheetWidth - minVisibleX + finalDrawWidth / 2, desiredCenterX),
+        );
+        const clampedCenterY = Math.max(
+          minVisibleY - finalDrawHeight / 2,
+          Math.min(sheetHeight - minVisibleY + finalDrawHeight / 2, desiredCenterY),
+        );
+        finalDrawX = clampedCenterX - finalDrawWidth / 2;
+        finalDrawY = clampedCenterY - finalDrawHeight / 2;
+      }
 
       placements.push({
         pageIndex,
@@ -242,10 +347,15 @@ export function computeImpositionPlan(
         cellY,
         cellWidth,
         cellHeight,
-        drawX,
-        drawY,
-        drawWidth,
-        drawHeight,
+        baseDrawX,
+        baseDrawY,
+        baseDrawWidth,
+        baseDrawHeight,
+        drawX: finalDrawX,
+        drawY: finalDrawY,
+        drawWidth: finalDrawWidth,
+        drawHeight: finalDrawHeight,
+        isAdjusted,
         noteArea,
       });
     }

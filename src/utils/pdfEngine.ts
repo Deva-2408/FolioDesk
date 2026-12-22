@@ -15,7 +15,7 @@ import {
   getCroppedDimensions,
   hasActiveCrop,
 } from "./cropMath";
-import { computeImpositionPlan } from "./layoutMath";
+import { computeImpositionPlan, isSheetImpositionActive } from "./layoutMath";
 import { getEffectiveDimensions } from "./pageOperations";
 import {
   COMPRESSION_PRESETS,
@@ -576,11 +576,7 @@ export async function exportEditedPdf(
   };
 
   const { layout } = options;
-  const useImposition =
-    layout.customGrid ||
-    layout.pagesPerSheet > 1 ||
-    layout.noteLines ||
-    layout.orientation !== "auto";
+  const useImposition = isSheetImpositionActive(layout);
 
   let outputSheetCount = 0;
 

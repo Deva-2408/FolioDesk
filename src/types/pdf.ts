@@ -2,6 +2,18 @@ export type InvertMode = "none" | "standard" | "smart-light" | "ink-saver";
 
 export type BlankPageStyle = "blank" | "ruled" | "grid";
 
+export type BlankPageSizePreset = "match" | "A4" | "LETTER";
+
+export type PageOrientation = "portrait" | "landscape";
+
+export type LayoutPositionEditMode = "swap" | "free";
+
+export interface SlidePlacementOverride {
+  offsetX: number; // fraction of sheetWidth (-0.85..0.85), 0 = grid slot center
+  offsetY: number; // fraction of sheetHeight (-0.85..0.85), 0 = grid slot center
+  scale: number; // multiplier on fitted slide dimensions (0.3..2.0), 1 = default
+}
+
 export type WorkspaceTab = "organize" | "crop" | "layout" | "invert" | "ocr" | "ai";
 
 export type LayoutDirection = "horizontal" | "vertical";
@@ -46,6 +58,7 @@ export interface PdfPageItem {
   sourceName: string;
   sourcePageIndex: number; // 0-based index in source PDF, or -1 for blank pages
   blankStyle?: BlankPageStyle;
+  blankSizePreset?: BlankPageSizePreset;
   widthPt: number;
   heightPt: number;
   rotation: 0 | 90 | 180 | 270;
@@ -70,6 +83,7 @@ export interface NUpLayoutConfig {
   noteLines: boolean;
   pageNumbers: PageNumberPosition;
   watermarkText: string;
+  placementOverrides?: Record<string, SlidePlacementOverride>;
 }
 
 export interface ChatMessage {

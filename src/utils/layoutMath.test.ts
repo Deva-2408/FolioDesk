@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_LAYOUT_CONFIG,
   computeImpositionPlan,
+  formatPaperSizeLabel,
+  hasActiveLayoutCustomization,
+  isSheetImpositionActive,
   resolveGridDimensions,
 } from "./layoutMath";
 
@@ -99,4 +102,46 @@ test("noteLines reserves non-overlapping note area beside slides", () => {
     assert.ok(p.noteArea, "noteArea exists");
     assert.ok(p.noteArea.x >= p.drawX + p.drawWidth, "note area sits cleanly right of slide");
   }
+});
+
+test("placementOverrides shifts and scales target slide while keeping noteArea anchored", () => {
+  const pages = sampleSlides.slice(0, 2).map((s, idx) => ({ ...s, id: `pg-${idx + 1}` }));
+  const basePlan = computeImpositionPlan(pages, {
+    ...DEFAULT_LAYOUT_CONFIG,
+    pagesPerSheet: 2,
+    direction: "horizontal",
+  });
+  const shiftedPlan = computeImpositionPlan(pages, {
+    ...DEFAULT_LAYOUT_CONFIG,
+    pagesPerSheet: 2,
+    direction: "horizontal",
+    placementOverrides: {
+      "pg-1": { offsetX: 0.1, offsetY: -0.05, scale: 1.2 },
+    },
+  });
+
+  const baseP1 = basePlan.sheets[0].placements[0];
+  const modP1 = shiftedPlan.sheets[0].placements[0];
+  assert.equal(modP1.isAdjusted, true);
+  assert.ok(Math.abs(modP1.drawWidth - baseP1.drawWidth * 1.2) < 1e-4);
+  assert.ok(modP1.drawX !== baseP1.drawX);
+  assert.equal(modP1.baseDrawX, baseP1.drawX);
+  assert.equal(shiftedPlan.sheets[0].placements[1].isAdjusted, false);
+});
+
+test("layout state helpers format US Letter and recognize orientation overrides", () => {
+  assert.equal(formatPaperSizeLabel("LETTER"), "US Letter");
+  assert.equal(formatPaperSizeLabel("A4"), "A4");
+  assert.equal(isSheetImpositionActive(DEFAULT_LAYOUT_CONFIG), false);
+  assert.equal(
+    isSheetImpositionActive({ ...DEFAULT_LAYOUT_CONFIG, orientation: "landscape" }),
+    true,
+  );
+  assert.equal(
+    hasActiveLayoutCustomization({
+      ...DEFAULT_LAYOUT_CONFIG,
+      placementOverrides: { "pg-1": { offsetX: 0.05, offsetY: 0, scale: 1 } },
+    }),
+    true,
+  );
 });

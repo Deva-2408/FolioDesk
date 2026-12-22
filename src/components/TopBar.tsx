@@ -15,6 +15,7 @@ interface TopBarProps {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onGoHome: () => void;
   onOpenExport: () => void;
 }
 
@@ -38,16 +39,23 @@ export function TopBar({
   canRedo,
   onUndo,
   onRedo,
+  onGoHome,
   onOpenExport,
 }: TopBarProps) {
   return (
-    <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
+    <header className="shrink-0 z-30 bg-white border-b border-slate-200">
       <div className="h-14 px-4 lg:px-6 flex items-center justify-between gap-4">
-        {/* Zone 1: Brand Wordmark + Active Document Context */}
+        {/* Zone 1: Brand Wordmark (Return Home) + Active Document Context */}
         <div className="flex items-center gap-3 min-w-0">
-          <span className="font-[var(--font-display)] text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+          <button
+            type="button"
+            onClick={onGoHome}
+            aria-label="Return to FolioDesk home"
+            title="Return to home"
+            className="font-[var(--font-display)] text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 rounded-md px-1 -mx-1 py-0.5 hover:text-blue-700 hover:bg-slate-100/80 focus-visible:outline-2 focus-visible:outline-blue-600 transition-colors cursor-pointer"
+          >
             FolioDesk
-          </span>
+          </button>
           {pageCount > 0 && (
             <div className="hidden sm:flex items-center gap-2 min-w-0 text-xs text-slate-500 border-l border-slate-200 pl-3">
               <span className="truncate font-medium text-slate-700 max-w-[260px]" title={documentTitle}>

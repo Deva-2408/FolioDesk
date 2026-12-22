@@ -6,7 +6,11 @@ import type {
   PdfPageItem,
   SourceDocument,
 } from "../types/pdf";
-import { computeImpositionPlan } from "../utils/layoutMath";
+import {
+  computeImpositionPlan,
+  formatPaperSizeLabel,
+  isSheetImpositionActive,
+} from "../utils/layoutMath";
 import {
   COMPRESSION_PRESETS,
   computeSizeSavings,
@@ -112,12 +116,10 @@ export function ExportModal({
   ).length;
   const hasEncryptedSource = targetPages.some((p) => sourcesById.get(p.sourceId)?.wasEncrypted);
   const plan = computeImpositionPlan(targetPages, layout);
-  const useNUp =
-    layout.customGrid ||
-    layout.pagesPerSheet > 1 ||
-    layout.noteLines ||
-    layout.orientation !== "auto";
+  const useNUp = isSheetImpositionActive(layout);
   const outputSheets = useNUp ? plan.sheets.length : targetPages.length;
+  const sheetOrientLabel =
+    plan.sheetWidth > plan.sheetHeight ? "Landscape" : "Portrait";
 
   const handleSelectPreset = (next: ExportCompressionPreset) => {
     setCompressionPreset(next);
@@ -325,9 +327,13 @@ export function ExportModal({
               <span>Output layout</span>
               <span className="font-semibold text-slate-900">
                 {useNUp
-                  ? `${plan.perSheet}-up ${layout.direction} (${outputSheets} ${
-                      outputSheets === 1 ? "sheet" : "sheets"
-                    })`
+                  ? layout.customGrid || layout.pagesPerSheet > 1
+                    ? `${plan.perSheet}-up ${layout.direction} · ${formatPaperSizeLabel(layout.paperSize)} ${sheetOrientLabel} (${outputSheets} ${
+                        outputSheets === 1 ? "sheet" : "sheets"
+                      })`
+                    : `${formatPaperSizeLabel(layout.paperSize)} ${sheetOrientLabel} (${outputSheets} ${
+                        outputSheets === 1 ? "sheet" : "sheets"
+                      })`
                   : `Original 1-up (${outputSheets} ${outputSheets === 1 ? "page" : "pages"})`}
               </span>
             </div>
