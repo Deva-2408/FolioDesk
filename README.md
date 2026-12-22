@@ -1,4 +1,4 @@
-# FolioDesk  (  https://foliodesk.ai.studio/ )
+# FolioDesk  (  [https://foliodesk.ai.studio/](https://foliodesk-sigma.vercel.app/) )
 
 **Precision PDF Editor, Imposition, OCR & AI Study Workbench**
 
